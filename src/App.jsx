@@ -43,8 +43,8 @@ async function hashGodPassword(password, salt) {
 const FIREBASE_URL = "https://werewolf-voting-default-rtdb.asia-southeast1.firebasedatabase.app";
 const FIREBASE_CONFIGURED = FIREBASE_URL !== "YOUR_DATABASE_URL" && FIREBASE_URL.startsWith("https://");
 // Firebase 專案設定 → 一般 → 你的應用程式 → Web API Key。
-// 未設定時，訪客與原有房間功能仍可使用，僅停用玩家帳號功能。
-const FIREBASE_API_KEY = "YOUR_FIREBASE_WEB_API_KEY";
+// Vercel 可用 VITE_FIREBASE_API_KEY 覆寫；Firebase Web API Key 本身是前端識別資訊。
+const FIREBASE_API_KEY = import.meta.env.VITE_FIREBASE_API_KEY || "AIzaSyBBb6rAxZ7g6QHi30S_GJi4G7LyTTP5ST8";
 const FIREBASE_AUTH_CONFIGURED = FIREBASE_API_KEY !== "YOUR_FIREBASE_WEB_API_KEY" && FIREBASE_API_KEY.length>10;
 const AUTH_STORAGE_KEY = "werewolf-player-session-v1";
 
