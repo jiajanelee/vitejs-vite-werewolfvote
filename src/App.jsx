@@ -42,6 +42,100 @@ async function hashGodPassword(password, salt) {
 // 格式：https://你的專案名稱-default-rtdb.firebaseio.com
 const FIREBASE_URL = "https://werewolf-voting-default-rtdb.asia-southeast1.firebasedatabase.app";
 const FIREBASE_CONFIGURED = FIREBASE_URL !== "YOUR_DATABASE_URL" && FIREBASE_URL.startsWith("https://");
+// Firebase 專案設定 → 一般 → 你的應用程式 → Web API Key。
+// 未設定時，訪客與原有房間功能仍可使用，僅停用玩家帳號功能。
+const FIREBASE_API_KEY = "YOUR_FIREBASE_WEB_API_KEY";
+const FIREBASE_AUTH_CONFIGURED = FIREBASE_API_KEY !== "YOUR_FIREBASE_WEB_API_KEY" && FIREBASE_API_KEY.length>10;
+const AUTH_STORAGE_KEY = "werewolf-player-session-v1";
+
+const DEFAULT_AVATAR_COLORS = {
+  male:{ cat:"#111827", bg:"#dbeafe", label:"黑貓" },
+  female:{ cat:"#f8fafc", bg:"#fce7f3", label:"白貓" },
+  other:{ cat:"#2563eb", bg:"#dbeafe", label:"藍貓" },
+};
+
+function defaultAvatar(gender="other") {
+  const c=DEFAULT_AVATAR_COLORS[gender]||DEFAULT_AVATAR_COLORS.other;
+  const stroke=gender==="female"?"#475569":"#0f172a";
+  const svg=`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="${c.bg}"/><path d="M30 48 25 22l25 15c9-4 19-4 28 0l25-15-5 27c7 8 11 18 11 30 0 25-20 39-45 39S19 104 19 79c0-12 4-23 11-31Z" fill="${c.cat}" stroke="${stroke}" stroke-width="5" stroke-linejoin="round"/><circle cx="48" cy="72" r="5" fill="${stroke}"/><circle cx="80" cy="72" r="5" fill="${stroke}"/><path d="M58 86h12l-6 6-6-6Zm-17 7c10 12 36 12 46 0" fill="none" stroke="${stroke}" stroke-width="4" stroke-linecap="round"/></svg>`;
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
+function avatarFor(profile={}) {
+  return profile.avatarData || profile.avatar || defaultAvatar(profile.gender);
+}
+
+async function resizeAvatarFile(file) {
+  if (!file?.type?.startsWith("image/")) throw new Error("請選擇圖片檔案");
+  if (file.size>8*1024*1024) throw new Error("圖片不可超過 8MB");
+  const source=await new Promise((resolve,reject)=>{
+    const reader=new FileReader();
+    reader.onload=()=>resolve(reader.result); reader.onerror=()=>reject(new Error("圖片讀取失敗"));
+    reader.readAsDataURL(file);
+  });
+  const image=await new Promise((resolve,reject)=>{
+    const img=new Image(); img.onload=()=>resolve(img); img.onerror=()=>reject(new Error("圖片格式無法辨識")); img.src=source;
+  });
+  const size=128, canvas=document.createElement("canvas"); canvas.width=size; canvas.height=size;
+  const ctx=canvas.getContext("2d");
+  const scale=Math.max(size/image.width,size/image.height);
+  const w=image.width*scale,h=image.height*scale;
+  ctx.drawImage(image,(size-w)/2,(size-h)/2,w,h);
+  return canvas.toDataURL("image/jpeg",0.72);
+}
+
+function readStoredSession() {
+  try { return JSON.parse(localStorage.getItem(AUTH_STORAGE_KEY)||"null"); } catch { return null; }
+}
+function storeSession(session) {
+  if (session) localStorage.setItem(AUTH_STORAGE_KEY,JSON.stringify(session));
+  else localStorage.removeItem(AUTH_STORAGE_KEY);
+}
+async function authRequest(mode,email,password) {
+  if (!FIREBASE_AUTH_CONFIGURED) throw new Error("尚未設定 Firebase Web API Key");
+  const endpoint=mode==="register"?"accounts:signUp":"accounts:signInWithPassword";
+  const res=await fetch(`https://identitytoolkit.googleapis.com/v1/${endpoint}?key=${FIREBASE_API_KEY}`,{
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({email,password,returnSecureToken:true}),
+  });
+  const data=await res.json();
+  if (!res.ok) {
+    const code=data?.error?.message||"AUTH_FAILED";
+    const messages={EMAIL_EXISTS:"此 Email 已註冊",INVALID_LOGIN_CREDENTIALS:"Email 或密碼錯誤",INVALID_EMAIL:"Email 格式不正確",WEAK_PASSWORD:"密碼至少需要 6 個字元",TOO_MANY_ATTEMPTS_TRY_LATER:"嘗試次數過多，請稍後再試"};
+    throw new Error(messages[code]||`帳號操作失敗：${code}`);
+  }
+  const session={uid:data.localId,email:data.email,idToken:data.idToken,refreshToken:data.refreshToken,expiresAt:Date.now()+Number(data.expiresIn||3600)*1000};
+  storeSession(session); return session;
+}
+async function getValidSession(session=readStoredSession()) {
+  if (!session) return null;
+  if (session.idToken && Number(session.expiresAt||0)>Date.now()+60000) return session;
+  if (!session.refreshToken || !FIREBASE_AUTH_CONFIGURED) return null;
+  const res=await fetch(`https://securetoken.googleapis.com/v1/token?key=${FIREBASE_API_KEY}`,{
+    method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},
+    body:new URLSearchParams({grant_type:"refresh_token",refresh_token:session.refreshToken}),
+  });
+  if (!res.ok) { storeSession(null); return null; }
+  const data=await res.json();
+  const fresh={uid:data.user_id,email:session.email,idToken:data.id_token,refreshToken:data.refresh_token,expiresAt:Date.now()+Number(data.expires_in||3600)*1000};
+  storeSession(fresh); return fresh;
+}
+async function userDataRequest(path,session,options={}) {
+  const fresh=await getValidSession(session);
+  if (!fresh) throw new Error("登入已過期，請重新登入");
+  const sep=path.includes("?")?"&":"?";
+  const res=await fetch(`${FIREBASE_URL}/${path}.json${sep}auth=${encodeURIComponent(fresh.idToken)}`,options);
+  if (!res.ok) throw new Error(`玩家資料存取失敗：${res.status} ${res.statusText}`);
+  return options.method==="DELETE"?null:res.json();
+}
+async function loadPlayerProfile(session) {
+  return (await userDataRequest(`profiles/${session.uid}`,session))||null;
+}
+async function patchPlayerProfile(session,data) {
+  return userDataRequest(`profiles/${session.uid}`,session,{
+    method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify(data),
+  });
+}
 
 // ── Storage (Firebase Realtime Database REST API) ─────────────────────────
 async function loadRoom(code) {
@@ -204,8 +298,8 @@ const PRESETS = [
         action:{ key:"witch", label:"女巫行動", multi:false, isWitch:true } },
       { roleId:"seer",      label:"預言家睜眼",  identifyPlayers:false,
         action:{ key:"check", label:"請選擇查驗目標", multi:false } },
-      { roleId:"hunter",    label:"獵人睜眼（確認開槍狀態）", identifyPlayers:false,
-        note:"首夜確認獵人是否開槍", action:null },
+      { roleId:"hunter",    label:"獵人睜眼（登記號碼並確認開槍狀態）", identifyPlayers:true,
+        note:"首夜登記獵人號碼並確認是否可以開槍", action:null },
     ],
   },
   {
@@ -570,6 +664,114 @@ function settleGame(room) {
   return true;
 }
 
+// ── Player scorecards ────────────────────────────────────────────────────
+// 自動分只採可由紀錄客觀判斷的項目；上帝仍可在結算頁以 0.5 分為單位加減表現分。
+function effectiveCamp(room,num,roles=room.roles||{}) {
+  if (Number(num)===Number(room.changelingWolfNum)) return "wolf";
+  return ROLE_MAP[roles?.[`p${num}`]]?.camp||"good";
+}
+function roleOwnerAtNight(room,history,roleId,deadBefore=new Set()) {
+  const owners=Object.entries(history.roles||room.roles||{})
+    .filter(([,rid])=>rid===roleId)
+    .map(([key])=>Number(key.replace("p","")));
+  return owners.find(n=>!deadBefore.has(n))||owners[owners.length-1]||null;
+}
+function addScoreDetail(details,points,label,category="performance") {
+  if (!details || !points) return;
+  details.push({points:Number(points),label,category});
+}
+function buildScorecards(room,manualAdjustments={}) {
+  const cards={}, preset=PRESETS.find(p=>p.id===room.preset);
+  for (let num=1;num<=PLAYER_COUNT;num++) {
+    const roleId=Number(num)===Number(room.changelingWolfNum)?"changeling":room.roles?.[`p${num}`];
+    const camp=effectiveCamp(room,num), won=camp===room.gameResult?.winner, details=[];
+    addScoreDetail(details,won?3:-3,won?"陣營勝利":"陣營落敗","result");
+    if ((room.sheriffHistory||[]).includes(num)) addScoreDetail(details,0.5,"曾持有警徽","badge");
+    cards[`p${num}`]={num,roleId,camp,won,details,baseScore:won?3:-3,performanceScore:0,manualScore:0,total:0,preset:room.preset,presetLabel:preset?.label||room.preset};
+  }
+
+  (room.voteHistory||[]).forEach(round=>{
+    Object.entries(round.votes||{}).forEach(([voterRaw,targetRaw])=>{
+      const voter=Number(voterRaw),target=Number(targetRaw);
+      if (!target || !cards[`p${voter}`]) return;
+      const helpful=effectiveCamp(room,voter)!==effectiveCamp(room,target);
+      addScoreDetail(cards[`p${voter}`].details,helpful?0.5:-0.5,
+        `${round.label||"投票"}：投給 ${target} 號（${helpful?"對立":"同陣營"}）`,"vote");
+    });
+  });
+
+  const deadBefore=new Set();
+  let previousDream=null;
+  (room.nightHistory||[]).forEach((h,index)=>{
+    const nightLabel=h.label||`第 ${index+1} 夜`;
+    const scoreHostileTarget=(actor,target,label)=>{
+      if (!actor || !target || !cards[`p${actor}`]) return;
+      const actorCamp=effectiveCamp(room,actor,h.roles||room.roles);
+      const helpful=effectiveCamp(room,target,h.roles||room.roles)!==actorCamp;
+      addScoreDetail(cards[`p${actor}`].details,helpful?0.5:-0.5,`${nightLabel}：${label} ${target} 號`,"night");
+    };
+    const scoreFriendlyTarget=(actor,target,label)=>{
+      if (!actor || !target || !cards[`p${actor}`]) return;
+      const actorCamp=effectiveCamp(room,actor,h.roles||room.roles);
+      const helpful=effectiveCamp(room,target,h.roles||room.roles)===actorCamp;
+      addScoreDetail(cards[`p${actor}`].details,helpful?0.5:-0.5,`${nightLabel}：${label} ${target} 號`,"night");
+    };
+    const seer=roleOwnerAtNight(room,h,"seer",deadBefore);
+    const spiritist=roleOwnerAtNight(room,h,"spiritist",deadBefore);
+    const witch=roleOwnerAtNight(room,h,"witch",deadBefore);
+    const guard=roleOwnerAtNight(room,h,"guard",deadBefore);
+    const merchant=roleOwnerAtNight(room,h,"merchant",deadBefore);
+    const dreamer=roleOwnerAtNight(room,h,"dreamer",deadBefore);
+    const dancer=roleOwnerAtNight(room,h,"dancer",deadBefore);
+    const magician=roleOwnerAtNight(room,h,"magician",deadBefore);
+    const actual=target=>swapTarget(Number(target),h.swap?.length===2?h.swap:null);
+    if (h.check) scoreHostileTarget(seer,actual(h.check),"查驗");
+    if (h.spiritCheck) scoreHostileTarget(spiritist,h.spiritCheck,"通靈查驗");
+    if (h.witchPoison) scoreHostileTarget(witch,actual(h.witchPoison),"毒殺");
+    if (h.witchSave) scoreFriendlyTarget(witch,actual(h.witchSave),"解救");
+    // 守衛只有實際擋到狼刀時才計分，避免每晚任意守人都累加。
+    if (h.guard && h.guard!=="空放" && actual(h.guard)===actual(h.kill)) scoreFriendlyTarget(guard,actual(h.guard),"成功守護");
+    if (h.grant) scoreFriendlyTarget(merchant,h.grant,"授予技能");
+    if (h.dream) {
+      const repeated=Number(previousDream)===Number(h.dream);
+      const wasProtected=actual(h.kill)===actual(h.dream)||actual(h.witchPoison)===actual(h.dream);
+      if (repeated) scoreHostileTarget(dreamer,actual(h.dream),"連續攝夢");
+      else if (wasProtected) scoreFriendlyTarget(dreamer,actual(h.dream),"攝夢保護");
+      previousDream=h.dream;
+    } else previousDream=null;
+    if (h.dance?.length===3 && dancer) {
+      (h.deaths||[]).filter(d=>String(d.reason||"").includes("舞池")).forEach(d=>scoreHostileTarget(dancer,d.num,"舞池結算使其出局"));
+    }
+    if (h.swap?.length===2 && h.kill && magician) {
+      const redirected=swapTarget(Number(h.kill),h.swap);
+      if (redirected!==Number(h.kill)) scoreHostileTarget(magician,redirected,"互換後轉移狼刀至");
+    }
+    (h.deaths||[]).forEach(d=>deadBefore.add(Number(d.num)));
+  });
+
+  Object.values(cards).forEach(card=>{
+    card.manualScore=Math.round(Number(manualAdjustments?.[`p${card.num}`]||0)*2)/2;
+    if (card.manualScore) addScoreDetail(card.details,card.manualScore,"上帝核定特殊貢獻／表現分","manual");
+    card.performanceScore=card.details.filter(d=>d.category!=="result").reduce((sum,d)=>sum+Number(d.points||0),0);
+    card.total=card.details.reduce((sum,d)=>sum+Number(d.points||0),0);
+  });
+  return cards;
+}
+
+function buildPersonalGameRecord(room,num) {
+  const card=room.scorecards?.[`p${num}`];
+  if (!card) return null;
+  const companions=Object.values(room.players||{}).filter(p=>p.num!==Number(num)).map(p=>({
+    num:p.num,nickname:p.nickname||`訪客 ${p.num} 號`,avatar:p.avatar||defaultAvatar(p.gender),guest:!p.uid,
+  }));
+  return {
+    roomCode:room.code,preset:room.preset,presetLabel:card.presetLabel,
+    roleId:card.roleId,camp:card.camp,won:card.won,total:card.total,
+    baseScore:card.baseScore,performanceScore:card.performanceScore,details:card.details,
+    companions,finishedAt:room.gameResult?.settledAt||Date.now(),dayCount:room.gameResult?.dayCount||room.dayCount,
+  };
+}
+
 const defaultRoom = (code, presetId = "std") => ({
   code, phase:"lobby",
   preset: presetId,
@@ -592,6 +794,9 @@ const defaultRoom = (code, presetId = "std") => ({
   lonegirlNewRole:null,       // 轉變後的角色 id
   pendingLonegirlInheritance:null, // 首夜偶像死亡時，等待警徽落地後繼承
   gameResult:null,            // 屠邊規則的最終勝負
+  sheriffHistory:[],          // 曾持有警徽的玩家，用於積分計算
+  scorecards:null,            // 上帝核定後的逐玩家積分卡
+  scoringFinalizedAt:null,
   changelingWolfNum:null,     // 百變狼王玩家號碼
   changelingWolfForm:null,    // 被轉化的原神職 roleId
   godPasswordSalt:null,       // 上帝密碼使用的隨機鹽值
@@ -928,6 +1133,96 @@ function PhaseIllustration({ isNight }) {
   );
 }
 
+function PlayerAvatar({ profile={}, size=44 }) {
+  return <img src={avatarFor(profile)} alt={profile.nickname?`${profile.nickname} 的頭像`:"玩家頭像"}
+    style={{ width:size,height:size,borderRadius:"50%",objectFit:"cover",border:`1px solid ${clr.border2}`,background:clr.bg2,flex:"0 0 auto" }}/>
+}
+
+function ScoreReview({ room, adjustments={}, onChange, onFinalize, loading }) {
+  const preview=buildScorecards(room,adjustments);
+  const occupied=new Set(Object.values(room.players||{}).map(p=>Number(p.num)));
+  return (
+    <div style={{ ...card,border:`1px solid ${clr.warn}` }}>
+      <div style={{fontSize:15,fontWeight:600,color:clr.text,marginBottom:4}}>🏅 對局積分核定</div>
+      <div style={{fontSize:12,color:clr.text3,marginBottom:12}}>
+        已自動計算勝負、警徽、投票與可判定的神職夜間表現；特殊貢獻可用 0.5 分調整。
+      </div>
+      <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(210px,1fr))",gap:8}}>
+        {Object.values(preview).filter(c=>occupied.has(c.num)).map(c=>{
+          const p=Object.values(room.players||{}).find(x=>Number(x.num)===c.num)||{};
+          const role=ROLE_MAP[c.roleId];
+          return <div key={c.num} style={{padding:10,border:`0.5px solid ${clr.border}`,borderRadius:"var(--border-radius-md)",background:clr.bg2}}>
+            <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:7}}>
+              <PlayerAvatar profile={p} size={34}/><div style={{minWidth:0}}>
+                <div style={{fontSize:13,fontWeight:600,color:clr.text}}>{c.num} 號・{p.nickname||"訪客"}</div>
+                <div style={{fontSize:11,color:clr.text3}}>{role?.emoji} {role?.label||"身分未定"}・{c.won?"勝方":"敗方"}</div>
+              </div><strong style={{marginLeft:"auto",color:c.total>=0?clr.success:clr.danger}}>{c.total>0?"+":""}{c.total}</strong>
+            </div>
+            <div style={{fontSize:11,color:clr.text2,marginBottom:7}}>基礎 {c.baseScore>0?"+":""}{c.baseScore}・自動/表現 {c.performanceScore>0?"+":""}{c.performanceScore}</div>
+            <div style={{display:"flex",alignItems:"center",gap:5}}>
+              <button onClick={()=>onChange(c.num,Number(adjustments[`p${c.num}`]||0)-0.5)} style={{...btn("default"),padding:"3px 9px"}}>−0.5</button>
+              <span style={{fontSize:12,color:clr.text2,minWidth:46,textAlign:"center"}}>手動 {Number(adjustments[`p${c.num}`]||0)>0?"+":""}{Number(adjustments[`p${c.num}`]||0)}</span>
+              <button onClick={()=>onChange(c.num,Number(adjustments[`p${c.num}`]||0)+0.5)} style={{...btn("default"),padding:"3px 9px"}}>+0.5</button>
+            </div>
+          </div>;
+        })}
+      </div>
+      <button disabled={loading} onClick={()=>onFinalize(adjustments)} style={{...btn("success",loading),width:"100%",marginTop:12}}>
+        確認積分並封存本局
+      </button>
+    </div>
+  );
+}
+
+function ProfileSpace({ profile, session, onSave, onLogout, onBack, loading, error }) {
+  const [draft,setDraft]=useState({nickname:profile?.nickname||"",gender:profile?.gender||"other",motto:profile?.motto||"",avatarData:profile?.avatarData||""});
+  const [avatarError,setAvatarError]=useState("");
+  useEffect(()=>setDraft({nickname:profile?.nickname||"",gender:profile?.gender||"other",motto:profile?.motto||"",avatarData:profile?.avatarData||""}),[profile?.updatedAt]);
+  const games=Object.values(profile?.games||{}).sort((a,b)=>Number(b.finishedAt||0)-Number(a.finishedAt||0));
+  const total=games.reduce((sum,g)=>sum+Number(g.total||0),0);
+  const onFile=async e=>{
+    try { setAvatarError(""); const avatarData=await resizeAvatarFile(e.target.files?.[0]); setDraft(p=>({...p,avatarData})); }
+    catch(err){ setAvatarError(err.message); }
+  };
+  return <div style={{maxWidth:720,margin:"0 auto",padding:"2rem 1rem"}}>
+    <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14}}>
+      <button onClick={onBack} style={btn("default")}>← 返回</button>
+      <button onClick={onLogout} style={btn("danger")}>登出</button>
+    </div>
+    <div style={card}>
+      <div style={{display:"flex",alignItems:"center",gap:12,marginBottom:14}}>
+        <PlayerAvatar profile={draft} size={72}/><div>
+          <h2 style={{margin:"0 0 3px",color:clr.text}}>玩家空間</h2>
+          <div style={{fontSize:12,color:clr.text3}}>{session?.email}</div>
+          <div style={{fontSize:14,color:total>=0?clr.success:clr.danger,marginTop:4}}>累積積分：{total>0?"+":""}{total}</div>
+        </div>
+      </div>
+      <label style={{fontSize:12,color:clr.text2}}>暱稱</label>
+      <input value={draft.nickname} maxLength={20} onChange={e=>setDraft(p=>({...p,nickname:e.target.value}))} style={{width:"100%",boxSizing:"border-box",padding:10,margin:"5px 0 10px",border:`0.5px solid ${clr.border2}`,borderRadius:"var(--border-radius-md)",background:clr.bg,color:clr.text}}/>
+      <label style={{fontSize:12,color:clr.text2}}>性別</label>
+      <div style={{display:"flex",gap:6,margin:"5px 0 10px"}}>{[["male","男"],["female","女"],["other","其他"]].map(([key,label])=><button key={key} onClick={()=>setDraft(p=>({...p,gender:key}))} style={btn(draft.gender===key?"primary":"default")}>{label}</button>)}</div>
+      <label style={{fontSize:12,color:clr.text2}}>座右銘</label>
+      <textarea value={draft.motto} maxLength={100} onChange={e=>setDraft(p=>({...p,motto:e.target.value}))} rows={3} style={{width:"100%",boxSizing:"border-box",padding:10,margin:"5px 0 10px",border:`0.5px solid ${clr.border2}`,borderRadius:"var(--border-radius-md)",background:clr.bg,color:clr.text,resize:"vertical"}}/>
+      <div style={{display:"flex",gap:8,flexWrap:"wrap",alignItems:"center"}}>
+        <label style={{...btn("default"),display:"inline-block"}}>上傳頭像<input type="file" accept="image/*" onChange={onFile} style={{display:"none"}}/></label>
+        {draft.avatarData&&<button onClick={()=>setDraft(p=>({...p,avatarData:""}))} style={btn("default")}>改用性別預設貓咪</button>}
+        <button disabled={loading||!draft.nickname.trim()} onClick={()=>onSave({...draft,nickname:draft.nickname.trim()})} style={{...btn("success",loading||!draft.nickname.trim()),marginLeft:"auto"}}>儲存個人資料</button>
+      </div>
+      {(avatarError||error)&&<div style={{fontSize:12,color:clr.danger,marginTop:8}}>{avatarError||error}</div>}
+    </div>
+    <div style={card}>
+      <div style={{fontSize:15,fontWeight:600,color:clr.text,marginBottom:10}}>歷史遊戲紀錄（{games.length}）</div>
+      {!games.length?<div style={{fontSize:13,color:clr.text3}}>完成並封存的登入對局會顯示在這裡。</div>:
+        <div style={{display:"flex",flexDirection:"column",gap:10}}>{games.map(g=><details key={g.roomCode} style={{border:`0.5px solid ${clr.border}`,borderRadius:"var(--border-radius-md)",padding:10}}>
+          <summary style={{cursor:"pointer",color:clr.text,fontSize:13}}><strong>{g.presetLabel}</strong>・{g.won?"勝利":"落敗"}・<span style={{color:Number(g.total)>=0?clr.success:clr.danger}}>{Number(g.total)>0?"+":""}{g.total} 分</span></summary>
+          <div style={{fontSize:12,color:clr.text2,marginTop:9}}>角色：{ROLE_MAP[g.roleId]?.emoji} {ROLE_MAP[g.roleId]?.label||g.roleId}　房號：{g.roomCode}</div>
+          <div style={{fontSize:12,color:clr.text2,marginTop:5}}>同局玩家：{(g.companions||[]).map(p=>p.nickname).join("、")||"—"}</div>
+          <div style={{marginTop:7}}>{(g.details||[]).map((d,i)=><div key={i} style={{fontSize:11,color:d.points>=0?clr.success:clr.danger}}>{d.points>0?"+":""}{d.points}　{d.label}</div>)}</div>
+        </details>)}</div>}
+    </div>
+  </div>;
+}
+
 function PlayerVoteHistory({ voteHistory }) {
   const [open, setOpen] = useState(false);
   if (!voteHistory?.length) return null;
@@ -964,6 +1259,7 @@ function PlayerGridGod({ room }) {
   return (
     <div style={{ display:"grid", gridTemplateColumns:"repeat(4, 1fr)", gap:8 }}>
       {nums.map(n => {
+        const player = Object.values(room.players||{}).find(p=>p.num===n);
         const roleId = room.roles?.[`p${n}`];
         const role   = roleId ? ROLE_MAP[roleId] : null;
         const rc     = roleId ? ROLE_COLORS[roleId] : null;
@@ -974,6 +1270,7 @@ function PlayerGridGod({ room }) {
           <div key={n} style={{ borderRadius:"var(--border-radius-md)", border:`0.5px solid ${clr.border}`,
             padding:"8px 4px", textAlign:"center", opacity:isDead?0.35:1, background:rc?rc.bg:"transparent" }}>
             <div style={{ fontSize:18, fontWeight:500, color:rc?rc.text:clr.text }}>{n}</div>
+            {player?.nickname && <div style={{fontSize:9,color:clr.text2,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{player.nickname}</div>}
             {isSheriff && <div style={{ fontSize:10, color:clr.warn }}>⭐ 警長</div>}
             {role && <div style={{ fontSize:10, color:rc?.text||clr.text3 }}>{role.emoji}{role.label}</div>}
             {isChangeling && <div style={{ fontSize:10, color:clr.danger }}>🃏 百變狼王</div>}
@@ -991,14 +1288,18 @@ function PlayerGrid({ room, myNum, onSelect }) {
   return (
     <div style={{ display:"grid", gridTemplateColumns:"repeat(4, 1fr)", gap:8 }}>
       {nums.map(n => {
+        const player = Object.values(room.players||{}).find(p=>p.num===n);
         const isMe = myNum===n;
         const isSheriff = room.sheriff===n;
         const isDead = Object.values(room.players||{}).find(p=>p.num===n)?.dead;
         return (
           <button key={n} onClick={() => onSelect&&onSelect(n)}
+            disabled={!!player&&!isMe}
             style={{ ...btn(isMe?"primary":"default"), display:"flex", flexDirection:"column",
-              alignItems:"center", gap:2, padding:"10px 4px", opacity:isDead?0.38:1 }}>
+              alignItems:"center", gap:2, padding:"8px 4px", opacity:isDead?0.38:player&&!isMe?0.55:1 }}>
+            {player&&<PlayerAvatar profile={player} size={28}/>}
             <span style={{ fontSize:20, fontWeight:500, lineHeight:1 }}>{n}</span>
+            {player?.nickname&&<span style={{fontSize:9,maxWidth:"100%",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{player.nickname}</span>}
             {isSheriff && <span style={{ fontSize:10, color:clr.warn }}>⭐</span>}
             {isDead && <span style={{ fontSize:10, color:clr.danger }}>出局</span>}
           </button>
@@ -1637,6 +1938,18 @@ function GodNightPanel({ room, godAction, loading }) {
         const wolfCount  = curPreset.roles.filter(rid=>rid==="wolf").length;
         const wolf2Sel   = na["id_wolf2"]||[];
         const wolfSel    = na["id_wolf"]||[];
+        // 首夜身分登記不可覆蓋先前角色；返回目前步驟時仍可重新選擇同類角色。
+        const editableRoleIds = currentStep.roleId==="wolf2"
+          ? ["wolf2","wolf"]
+          : [currentStep.roleId];
+        const identityOpts = aliveNums.filter(n=>{
+          const assignedRole = room.roles?.[`p${n}`];
+          return !assignedRole || editableRoleIds.includes(assignedRole);
+        });
+        const assignedIdentityNums = aliveNums.filter(n=>{
+          const assignedRole = room.roles?.[`p${n}`];
+          return assignedRole && !editableRoleIds.includes(assignedRole);
+        });
         const danceEligibleCount = aliveNums.filter(n=>!(room.danceHistory||[]).includes(n)).length;
         const invalidDance = act?.isDance && danceEligibleCount>=3 && (na.dance||[]).length!==3;
         const invalidMask = act?.isMaskAction && (!(na.maskQuery||[])[0] ||
@@ -1645,7 +1958,10 @@ function GodNightPanel({ room, godAction, loading }) {
         const invalidWitch = act?.isWitch && na.witchChoice==="poison" && !(na.witchTarget||[])[0];
         const invalidChangelingIdentity = room.preset==="changeling_wolfking" && isFirstNight && currentStep.identifyPlayers &&
           (currentStep.roleId==="wolf" ? wolfSel.length!==wolfCount : (na[`id_${currentStep.roleId}`]||[]).length!==1);
-        const cannotAdvance = invalidDance || invalidMask || invalidChangeling || invalidWitch || invalidChangelingIdentity;
+        const invalidLonegirlHunterIdentity = room.preset==="lonegirl" && isFirstNight &&
+          currentStep.roleId==="hunter" && !(na["id_hunter"]||[])[0];
+        const cannotAdvance = invalidDance || invalidMask || invalidChangeling || invalidWitch ||
+          invalidChangelingIdentity || invalidLonegirlHunterIdentity;
 
         return (
           <div style={{ padding:"12px 14px", borderRadius:"var(--border-radius-md)",
@@ -1683,6 +1999,11 @@ function GodNightPanel({ room, godAction, loading }) {
                 <div style={{ fontSize:12, fontWeight:500, color:clr.text, marginBottom:6 }}>
                   ① 角色玩家號碼
                 </div>
+                {assignedIdentityNums.length>0 && (
+                  <div style={{fontSize:11,color:clr.text3,marginBottom:7}}>
+                    已登記、不可重複選擇：{assignedIdentityNums.join("、")} 號
+                  </div>
+                )}
                 {isWolfCamp ? (
                   <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
                     {/* 隱藏狼步驟：只顯示自己的號碼，不與狼王／小狼見面 */}
@@ -1693,7 +2014,7 @@ function GodNightPanel({ room, godAction, loading }) {
                         </div>
                         <NightPickBtn
                           stateKey={currentStep.roleId==="mechawolf"?"id_mechawolf":"id_mask"} multi={false}
-                          label="" opts={aliveNums}
+                          label="" opts={identityOpts}
                           na={na} setNightActions={setNightActions}
                         />
                       </div>
@@ -1708,7 +2029,7 @@ function GodNightPanel({ room, godAction, loading }) {
                             </div>
                             <NightPickBtn
                               stateKey="id_wolf2" multi={true}
-                              label="" opts={aliveNums.filter(n=>!wolfSel.includes(n))}
+                              label="" opts={identityOpts.filter(n=>!wolfSel.includes(n))}
                               na={na} setNightActions={setNightActions}
                             />
                           </div>
@@ -1720,7 +2041,7 @@ function GodNightPanel({ room, godAction, loading }) {
                           </div>
                           <NightPickBtn
                             stateKey="id_wolf" multi={true}
-                            label="" opts={aliveNums.filter(n=>!wolf2Sel.includes(n))}
+                            label="" opts={identityOpts.filter(n=>!wolf2Sel.includes(n))}
                             na={na} setNightActions={setNightActions}
                           />
                         </div>
@@ -1732,9 +2053,7 @@ function GodNightPanel({ room, godAction, loading }) {
                     stateKey={`id_${currentStep.roleId}`}
                     multi={false}
                     label={`${role?.label} 是幾號？`}
-                    opts={room.preset==="changeling_wolfking"
-                      ? aliveNums.filter(n=>!room.roles?.[`p${n}`] || room.roles?.[`p${n}`]===currentStep.roleId)
-                      : aliveNums}
+                    opts={identityOpts}
                     na={na}
                     setNightActions={setNightActions}
                   />
@@ -2306,7 +2625,7 @@ function GodNightPanel({ room, godAction, loading }) {
                 return <div style={{ fontSize:12, color:clr.text3, fontStyle:"italic" }}>此角色夜晚無行動，請閉眼</div>;
               }
               // 獵人第一步「確認身分」（identifyPlayers:true）：只輸入號碼，不顯示開槍狀態
-              if (currentStep.identifyPlayers && room.preset!=="changeling_wolfking") {
+              if (currentStep.identifyPlayers && !["changeling_wolfking","lonegirl"].includes(room.preset)) {
                 return <div style={{ fontSize:12, color:clr.text3 }}>身分確認完畢後，請閉眼等待後續通知</div>;
               }
               // 獵人確認開槍狀態
@@ -2444,8 +2763,26 @@ export default function App() {
   const [godLoginOpen,      setGodLoginOpen]      = useState(false);
   const [myVote,     setMyVote]     = useState(null);
   const [voted,      setVoted]      = useState(false);
+  const [authSession,setAuthSession]= useState(null);
+  const [profile,    setProfile]    = useState(null);
+  const [authMode,   setAuthMode]   = useState("login");
+  const [accountReturnScreen,setAccountReturnScreen]=useState("home");
+  const [authForm,   setAuthForm]   = useState({email:"",password:"",nickname:"",gender:"other",motto:"",avatarData:""});
+  const [authLoading,setAuthLoading]= useState(false);
+  const [authError,  setAuthError]  = useState("");
   const pollRef     = useRef(null);
   const prevPhaseRef= useRef(null);
+
+  useEffect(()=>{
+    let active=true;
+    (async()=>{
+      const session=await getValidSession();
+      if (!active||!session) return;
+      try { const data=await loadPlayerProfile(session); if (active) { setAuthSession(session); setProfile(data); } }
+      catch { storeSession(null); }
+    })();
+    return()=>{active=false;};
+  },[]);
 
   const poll = useCallback(async () => {
     if (!roomCode) return;
@@ -2467,6 +2804,60 @@ export default function App() {
       prevPhaseRef.current = room.phase;
     }
   }, [room?.phase]);
+
+  // 積分封存後，由登入玩家本人以自己的 Firebase 權杖領取個人歷史紀錄。
+  useEffect(()=>{
+    if (!authSession||!room?.scoringFinalizedAt||!myNum) return;
+    const seated=room.players?.[`p${myNum}`];
+    if (seated?.uid!==authSession.uid || profile?.games?.[room.code]) return;
+    const record=buildPersonalGameRecord(room,myNum);
+    if (!record) return;
+    let active=true;
+    (async()=>{
+      try {
+        await userDataRequest(`profiles/${authSession.uid}/games/${room.code}`,authSession,{
+          method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(record),
+        });
+        if (active) setProfile(p=>({...p,games:{...(p?.games||{}),[room.code]:record}}));
+      } catch(err) { if (active) setError(`積分紀錄同步失敗：${err.message}`); }
+    })();
+    return()=>{active=false;};
+  },[room?.scoringFinalizedAt,room?.code,authSession?.uid,myNum]);
+
+  async function handleAccountSubmit() {
+    setAuthError("");
+    if (!FIREBASE_AUTH_CONFIGURED) return setAuthError("請先在程式碼中設定 Firebase Web API Key");
+    if (!authForm.email.trim()||authForm.password.length<6) return setAuthError("請輸入有效 Email，密碼至少 6 個字元");
+    if (authMode==="register"&&!authForm.nickname.trim()) return setAuthError("請輸入暱稱");
+    setAuthLoading(true);
+    try {
+      const session=await authRequest(authMode,authForm.email.trim(),authForm.password);
+      let data=await loadPlayerProfile(session);
+      if (authMode==="register") {
+        const created={nickname:authForm.nickname.trim(),gender:authForm.gender,motto:authForm.motto.trim(),avatarData:authForm.avatarData||null,email:session.email,createdAt:Date.now(),updatedAt:Date.now()};
+        await patchPlayerProfile(session,created); data=created;
+      }
+      setAuthSession(session); setProfile(data||{nickname:session.email.split("@")[0],gender:"other",motto:""});
+      setAuthForm({email:"",password:"",nickname:"",gender:"other",motto:"",avatarData:""});
+      setScreen(accountReturnScreen||"home");
+    } catch(err) { setAuthError(err.message); }
+    finally { setAuthLoading(false); }
+  }
+
+  async function saveProfile(data) {
+    if (!authSession) return;
+    setAuthLoading(true); setAuthError("");
+    try {
+      const patch={...data,avatarData:data.avatarData||null,updatedAt:Date.now()};
+      await patchPlayerProfile(authSession,patch);
+      setProfile(p=>({...p,...patch}));
+    } catch(err) { setAuthError(err.message); }
+    finally { setAuthLoading(false); }
+  }
+
+  function logout() {
+    storeSession(null); setAuthSession(null); setProfile(null); setMyNum(null); setIsGod(false); setScreen("home");
+  }
 
   // ── Create / Join ───────────────────────────────────────────────────────
   async function createRoom() {
@@ -2502,16 +2893,27 @@ export default function App() {
     const r    = await loadRoom(code);
     if (!r) return setError("找不到房間，請確認房號");
     setIsGod(false); setGodLoginOpen(false); setJoinGodPassword("");
-    setRoomCode(code); setRoom(r); setScreen("join");
+    setRoomCode(code); setRoom(r);
+    const existing=authSession&&Object.values(r.players||{}).find(p=>p.uid===authSession.uid);
+    if (existing) { setMyNum(existing.num); setScreen("player"); }
+    else setScreen("join");
   }
 
   async function selectSeat(n) {
     const r = await loadRoom(roomCode);
-    if (!r.players[`p${n}`]) {
-      r.players[`p${n}`] = { num:n, dead:false };
-      r.log.push(`玩家選擇了 ${n} 號座位`);
-      await saveRoom(r);
+    if (!r) return setError("無法載入房間資料");
+    if (r.players?.[`p${n}`]) return setError("此座位已被其他玩家選擇");
+    if (authSession) {
+      const existing=Object.values(r.players||{}).find(p=>p.uid===authSession.uid);
+      if (existing) { setMyNum(existing.num); setRoom(r); setScreen("player"); return; }
     }
+    if (!r.players) r.players={};
+    r.players[`p${n}`] = authSession ? {
+      num:n,dead:false,uid:authSession.uid,nickname:profile?.nickname||authSession.email,
+      gender:profile?.gender||"other",avatar:avatarFor(profile||{}),guest:false,
+    } : { num:n,dead:false,nickname:`訪客 ${n} 號`,gender:"other",avatar:defaultAvatar("other"),guest:true };
+    r.log.push(`${authSession?(profile?.nickname||"登入玩家"):"訪客"}選擇了 ${n} 號座位`);
+    await saveRoom(r);
     setMyNum(n); setRoom(r); setScreen("player");
   }
 
@@ -2561,6 +2963,10 @@ export default function App() {
       if (r.lonegirlNewRole    === undefined) r.lonegirlNewRole    = null;
       if (r.pendingLonegirlInheritance===undefined) r.pendingLonegirlInheritance=null;
       if (r.gameResult===undefined) r.gameResult=null;
+      if (!r.sheriffHistory) r.sheriffHistory=[];
+      if (r.sheriff && !r.sheriffHistory.includes(Number(r.sheriff))) r.sheriffHistory.push(Number(r.sheriff));
+      if (r.scorecards===undefined) r.scorecards=null;
+      if (r.scoringFinalizedAt===undefined) r.scoringFinalizedAt=null;
       if (r.changelingWolfNum===undefined) r.changelingWolfNum=null;
       if (r.changelingWolfForm===undefined) r.changelingWolfForm=null;
       if (!r.players)  r.players  = {};
@@ -2608,6 +3014,7 @@ export default function App() {
           const lbl=r.campaign.pkRound?"警長競選 PK":"警長競選";
           if (winners.length===1) {
             r.sheriff=winners[0];
+            if (!r.sheriffHistory.includes(winners[0])) r.sheriffHistory.push(winners[0]);
             r.campaign.result={ winner:winners[0], tally };
             r.campaign.votesPublished=true;
             r.voteHistory.push({ type:"campaign", label:lbl, candidates:finals, votes:{...votes}, tally, winner:winners[0] });
@@ -2677,6 +3084,13 @@ export default function App() {
           // Handle wolf identity split
           if (d._wolfIdentify) {
             const wi = d._wolfIdentify;
+            // 返回首夜前一步重新選號時，先移除該步驟舊身分，避免同一角色殘留多份。
+            const wolfRoleIdsToReplace = payload.roleId==="wolf2"
+              ? ["wolf2","wolf"]
+              : [payload.roleId];
+            Object.keys(r.roles).forEach(key=>{
+              if (wolfRoleIdsToReplace.includes(r.roles[key])) delete r.roles[key];
+            });
             wi.wolf2.forEach(n    => { r.roles[`p${n}`]="wolf2";    });
             wi.wolf.forEach(n     => { r.roles[`p${n}`]="wolf";     });
             (wi.mechawolf||[]).forEach(n=>{ r.roles[`p${n}`]="mechawolf"; });
@@ -2687,6 +3101,9 @@ export default function App() {
           } else {
             Object.entries(d).forEach(([k,v]) => r.night[k]=v);
             if (payload.roleId && payload.nums?.length) {
+              Object.keys(r.roles).forEach(key=>{
+                if (r.roles[key]===payload.roleId) delete r.roles[key];
+              });
               payload.nums.forEach(n => { r.roles[`p${n}`]=payload.roleId; });
             }
           }
@@ -2872,7 +3289,17 @@ export default function App() {
 
         case "transferSheriff": {
           r.sheriff=payload.to;
+          if (payload.to && !r.sheriffHistory.includes(Number(payload.to))) r.sheriffHistory.push(Number(payload.to));
           r.log.push(payload.to?`警徽移交給 ${payload.to} 號`:"警徽銷毀"); break;
+        }
+
+        case "finalizeScores": {
+          if (!r.gameResult) return setError("遊戲尚未結束，無法結算積分");
+          if (r.scoringFinalizedAt) return setError("本局積分已封存");
+          r.scorecards=buildScorecards(r,payload.adjustments||{});
+          r.scoringFinalizedAt=Date.now();
+          r.log.push("🏅 本局積分已由上帝核定並封存");
+          break;
         }
 
         case "startDay": {
@@ -2959,11 +3386,55 @@ export default function App() {
     border:`0.5px solid ${clr.border2}`, background:clr.bg, color:clr.text,
     fontSize:16, width:"100%", boxSizing:"border-box", outline:"none", marginBottom:10 };
 
+  if (screen==="account" && authSession) return <ProfileSpace profile={profile||{}} session={authSession}
+    onSave={saveProfile} onLogout={logout} onBack={()=>setScreen(accountReturnScreen||"home")} loading={authLoading} error={authError}/>;
+
+  if (screen==="account") return (
+    <div style={{maxWidth:480,margin:"0 auto",padding:"2rem 1rem"}}>
+      <button onClick={()=>setScreen(accountReturnScreen||"home")} style={{...btn("default"),marginBottom:14}}>← 返回</button>
+      <div style={card}>
+        <h2 style={{color:clr.text,marginTop:0}}>{authMode==="register"?"建立玩家帳號":"玩家登入"}</h2>
+        {!FIREBASE_AUTH_CONFIGURED&&<div style={{padding:10,marginBottom:12,background:clr.warnBg,color:clr.warn,borderRadius:"var(--border-radius-md)",fontSize:12}}>帳號功能尚未設定 Firebase Web API Key；訪客仍可正常入座。</div>}
+        {authMode==="register"&&<div style={{display:"flex",alignItems:"center",gap:10,marginBottom:12}}>
+          <PlayerAvatar profile={authForm} size={58}/>
+          <label style={{...btn("default"),display:"inline-block"}}>選擇頭像<input type="file" accept="image/*" style={{display:"none"}} onChange={async e=>{
+            try { const avatarData=await resizeAvatarFile(e.target.files?.[0]); setAuthForm(p=>({...p,avatarData})); setAuthError(""); }
+            catch(err){setAuthError(err.message);}
+          }}/></label>
+          {authForm.avatarData&&<button onClick={()=>setAuthForm(p=>({...p,avatarData:""}))} style={btn("default")}>使用預設貓咪</button>}
+        </div>}
+        <input type="email" autoComplete="email" placeholder="Email" value={authForm.email} onChange={e=>setAuthForm(p=>({...p,email:e.target.value}))} style={inputStyle}/>
+        <input type="password" autoComplete={authMode==="register"?"new-password":"current-password"} placeholder="密碼（至少 6 個字元）" value={authForm.password} onChange={e=>setAuthForm(p=>({...p,password:e.target.value}))} onKeyDown={e=>{if(e.key==="Enter"&&authMode==="login")handleAccountSubmit();}} style={inputStyle}/>
+        {authMode==="register"&&<>
+          <input placeholder="暱稱" maxLength={20} value={authForm.nickname} onChange={e=>setAuthForm(p=>({...p,nickname:e.target.value}))} style={inputStyle}/>
+          <div style={{fontSize:12,color:clr.text2,marginBottom:5}}>性別（未上傳頭像時決定預設貓咪）</div>
+          <div style={{display:"flex",gap:6,marginBottom:10}}>{[["male","男・黑貓"],["female","女・白貓"],["other","其他・藍貓"]].map(([key,label])=><button key={key} onClick={()=>setAuthForm(p=>({...p,gender:key}))} style={btn(authForm.gender===key?"primary":"default")}>{label}</button>)}</div>
+          <textarea placeholder="座右銘（選填）" maxLength={100} rows={3} value={authForm.motto} onChange={e=>setAuthForm(p=>({...p,motto:e.target.value}))} style={{...inputStyle,resize:"vertical"}}/>
+        </>}
+        <button disabled={authLoading} onClick={handleAccountSubmit} style={{...btn("primary",authLoading),width:"100%",padding:11}}>{authLoading?"處理中...":authMode==="register"?"註冊帳號":"登入"}</button>
+        <button onClick={()=>{setAuthMode(m=>m==="register"?"login":"register");setAuthError("");}} style={{...btn("default"),width:"100%",marginTop:8}}>{authMode==="register"?"已有帳號？切換登入":"還沒有帳號？建立帳號"}</button>
+        {authError&&<div style={{color:clr.danger,fontSize:13,marginTop:8}}>{authError}</div>}
+      </div>
+    </div>
+  );
+
   // ── HOME ─────────────────────────────────────────────────────────────────
   if (screen==="home") return (
     <div style={{ maxWidth:480, margin:"0 auto", padding:"2rem 1rem" }}>
       <h2 style={{ color:clr.text, marginBottom:4 }}>🐺 狼人殺投票系統</h2>
       <p style={{ color:clr.text2, marginBottom:16, fontSize:14 }}>12人局 · 線下輔助工具</p>
+
+      <div style={{...card,padding:"12px 14px"}}>
+        {authSession?<div style={{display:"flex",alignItems:"center",gap:10}}>
+          <PlayerAvatar profile={profile||{}} size={46}/><div style={{minWidth:0}}>
+            <div style={{fontSize:14,fontWeight:600,color:clr.text}}>{profile?.nickname||authSession.email}</div>
+            <div style={{fontSize:11,color:clr.text3,overflow:"hidden",textOverflow:"ellipsis"}}>{profile?.motto||"已登入玩家帳號"}</div>
+          </div><button onClick={()=>{setAccountReturnScreen("home");setScreen("account");}} style={{...btn("primary"),marginLeft:"auto",whiteSpace:"nowrap"}}>玩家空間</button>
+        </div>:<div>
+          <div style={{fontSize:13,color:clr.text2,marginBottom:8}}>登入後可保存戰績、共同玩家與積分；也可以訪客身分直接加入。</div>
+          <div style={{display:"flex",gap:8}}><button onClick={()=>{setAccountReturnScreen("home");setAuthMode("login");setScreen("account");}} style={{...btn("primary"),flex:1}}>玩家登入</button><button onClick={()=>{setAccountReturnScreen("home");setAuthMode("register");setScreen("account");}} style={{...btn("default"),flex:1}}>建立帳號</button></div>
+        </div>}
+      </div>
 
       {!FIREBASE_CONFIGURED && (
         <div style={{ marginBottom:16, padding:"10px 14px", borderRadius:"var(--border-radius-md)",
@@ -3035,6 +3506,11 @@ export default function App() {
     <div style={{ maxWidth:480, margin:"0 auto", padding:"2rem 1rem" }}>
       <h2 style={{ color:clr.text }}>選擇你的號碼</h2>
       <p style={{ color:clr.text2, fontSize:13 }}>房號：<strong>{room.code}</strong></p>
+      <div style={{...card,padding:10,display:"flex",alignItems:"center",gap:8}}>
+        <PlayerAvatar profile={authSession?(profile||{}):{gender:"other"}} size={38}/>
+        <div style={{fontSize:12,color:clr.text2}}>{authSession?<>將以 <strong>{profile?.nickname||authSession.email}</strong> 入座，對局結束後保存戰績。</>:<>尚未登入，將以<strong>訪客</strong>身分入座。</>}</div>
+        {!authSession&&<button onClick={()=>{setAccountReturnScreen("join");setAuthMode("login");setScreen("account");}} style={{...btn("default"),marginLeft:"auto",padding:"5px 9px",whiteSpace:"nowrap"}}>先登入</button>}
+      </div>
       <div style={card}>
         <button onClick={rejoinAsGod} style={{ ...btn("warn"), width:"100%", padding:"10px 0", fontSize:14, marginBottom:14 }}>
           {godLoginOpen?"驗證密碼並進入上帝視角":"以上帝身份進入"}
@@ -3085,12 +3561,23 @@ export default function App() {
           <h2 style={{ margin:0, color:clr.text }}>{myNum} 號玩家 {isSheriff&&"⭐"}</h2>
           <span style={{ fontSize:13, color:clr.text2 }}>房號：{room.code}</span>
         </div>
-        <span style={tag(phase==="lobby"?"gray":"info")}>{PHASES[phase]||phase}</span>
+        <div style={{display:"flex",alignItems:"center",gap:6}}>
+          {authSession&&<button onClick={()=>{setAccountReturnScreen("player");setScreen("account");}} style={{...btn("default"),padding:"5px 8px"}}>個人空間</button>}
+          <span style={tag(phase==="lobby"?"gray":"info")}>{PHASES[phase]||phase}</span>
+        </div>
       </div>
 
       {phase==="gameOver" && room.gameResult && (
         <div style={card}><GameResult result={room.gameResult} /></div>
       )}
+      {phase==="gameOver" && room.scorecards?.[`p${myNum}`] && (()=>{
+        const score=room.scorecards[`p${myNum}`];
+        return <div style={card}>
+          <div style={{fontSize:14,fontWeight:600,color:clr.text,marginBottom:7}}>本局積分：<span style={{color:score.total>=0?clr.success:clr.danger}}>{score.total>0?"+":""}{score.total}</span></div>
+          {(score.details||[]).map((d,i)=><div key={i} style={{fontSize:12,color:d.points>=0?clr.success:clr.danger,marginTop:3}}>{d.points>0?"+":""}{d.points}　{d.label}</div>)}
+          {authSession?<div style={{fontSize:11,color:clr.text3,marginTop:8}}>此紀錄已同步至玩家空間。</div>:<div style={{fontSize:11,color:clr.warn,marginTop:8}}>訪客對局不會保存至個人歷史。</div>}
+        </div>;
+      })()}
 
       {/* LOBBY */}
       {phase==="lobby" && !room.rolesRevealed && (
@@ -3383,6 +3870,14 @@ function GodView({ room, phase, campaign: campaignProp, exile: exileProp, sherif
 
       {room.phase==="gameOver" && room.gameResult && (
         <div style={card}><GameResult result={room.gameResult} /></div>
+      )}
+      {room.phase==="gameOver" && room.gameResult && !room.scoringFinalizedAt && (
+        <ScoreReview room={room} adjustments={godInput.scoreAdjustments||{}}
+          onChange={(num,value)=>setGodInput(p=>({...p,scoreAdjustments:{...(p.scoreAdjustments||{}),[`p${num}`]:value}}))}
+          onFinalize={adjustments=>godAction("finalizeScores",{adjustments})} loading={loading}/>
+      )}
+      {room.phase==="gameOver" && room.scoringFinalizedAt && (
+        <div style={{...card,background:clr.successBg,color:clr.success,fontSize:13}}>🏅 本局積分已封存；登入玩家開啟本局時會自動同步至個人歷史。</div>
       )}
 
       {/* ── Tab bar (skip pre-game lobby; show after first night and all other phases) ── */}

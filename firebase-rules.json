@@ -1,0 +1,33 @@
+{
+  "rules": {
+    "rooms": {
+      "$roomCode": {
+        ".read": true,
+        ".write": true
+      }
+    },
+    "profiles": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "email": {
+          ".validate": "!newData.exists() || newData.val() === auth.token.email"
+        },
+        "nickname": {
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length > 0 && newData.val().length <= 20)"
+        },
+        "gender": {
+          ".validate": "!newData.exists() || newData.val() === 'male' || newData.val() === 'female' || newData.val() === 'other'"
+        },
+        "motto": {
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length <= 100)"
+        },
+        "avatarData": {
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length <= 150000)"
+        }
+      }
+    },
+    ".read": false,
+    ".write": false
+  }
+}
